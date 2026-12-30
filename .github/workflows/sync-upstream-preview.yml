@@ -1,0 +1,124 @@
+name: sync-upstream-preview
+
+# 定时/手动检查上游 numbereleven-a/TizenTube-old-tizen 最新 release，
+# 用 tools/patch_upstream.py 重放 preview 补丁 → 纯 ES5 门禁 → 构建未签名 .wgt
+# → 校验 → 上传 artifact 并发布 GitHub Release（gh CLI + 仓库自带 GITHUB_TOKEN）。
+on:
+  schedule:
+    - cron: '17 3 * * *'          # 每天 03:17 UTC (11:17 CST)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-preview
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Resolve latest upstream release and download source
+        id: up
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p build build/secrets
+          python3 tools/resolve_upstream.py --download build/upstream.zip --out-dir build/upstream
+
+      - name: Write sync token from repository secret
+        env:
+          TTP_SYNC_TOKEN: ${{ secrets.TTP_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${TTP_SYNC_TOKEN:-}" ]; then echo "secret TTP_SYNC_TOKEN is empty" >&2; exit 1; fi
+          printf '%s' "$TTP_SYNC_TOKEN" > build/secrets/sync.token
+          chmod 600 build/secrets/sync.token
+          test -s build/secrets/sync.token
+
+      - name: Replay preview patch onto upstream source (fails loudly on anchor mismatch)
+        id: patch
+        env:
+          UPSTREAM_VERSION: ${{ steps.up.outputs.version }}
+        run: |
+          set -euo pipefail
+          PB="$(tr -d '\r\n' < PREVIEW_BUILD)"
+          echo "upstream=$UPSTREAM_VERSION preview=$PB"
+          python3 tools/patch_upstream.py \
+            --src build/upstream --out app \
+            --version "$UPSTREAM_VERSION" --preview-build "$PB" \
+            --endpoint "http://192.168.31.2:18091/preview.json" \
+            --sync-endpoint "http://192.168.31.2:18091/sync" \
+            --shp preview-src/shp-deeplink.js \
+            --sync-js preview-src/sp-sync.js \
+            --sync-token build/secrets/sync.token \
+            --force
+
+      - name: ES5 gate (acorn ecmaVersion 5)
+        run: |
+          set -euo pipefail
+          npm install --no-save --silent acorn@8
+          node tools/es5check.js app
+
+      - name: Build unsigned preview wgt
+        id: build
+        run: |
+          set -euo pipefail
+          python3 tools/ci_build.py --app app --out dist
+
+      - name: Verify wgt contents
+        env:
+          UPSTREAM_VERSION: ${{ steps.up.outputs.version }}
+        run: |
+          set -euo pipefail
+          PB="$(tr -d '\r\n' < PREVIEW_BUILD)"
+          python3 tools/verify_wgt.py "dist/${{ steps.build.outputs.base }}-unsigned.wgt" \
+            --expect-version "$UPSTREAM_VERSION" --expect-preview "$PB"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.build.outputs.base }}
+          path: |
+            dist/${{ steps.build.outputs.base }}-unsigned.wgt
+            dist/${{ steps.build.outputs.base }}-unsigned.wgt.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_VERSION: ${{ steps.up.outputs.version }}
+        run: |
+          set -euo pipefail
+          PB="$(tr -d '\r\n' < PREVIEW_BUILD)"
+          N="${PB#preview.}"
+          TAG="preview-v${UPSTREAM_VERSION}-${N}"
+          BASE="${{ steps.build.outputs.base }}"
+          WGT="dist/${BASE}-unsigned.wgt"
+          SHA="$(sha256sum "$WGT" | awk '{print $1}')"
+          NOTES="Upstream TizenTube-old-tizen ${UPSTREAM_VERSION} + preview patch ${PB} (Smart Hub Preview deep link + sp-sync feed sync). Unsigned wgt; sign with your own Samsung certificate before sideloading. sha256: ${SHA}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$WGT" "${WGT}.sha256" --clobber
+          else
+            gh release create "$TAG" "$WGT" "${WGT}.sha256" \
+              --title "${BASE}" --notes "$NOTES" --target "${GITHUB_SHA}"
+          fi
+          echo "RELEASE_TAG=$TAG"
+          echo "WGT=$WGT"
+          echo "SHA256=$SHA"
