@@ -1,8 +1,0 @@
-name: ping-runner
-on:
-  workflow_dispatch:
-jobs:
-  ping:
-    runs-on: [self-hosted, ttp-preview]
-    steps:
-      - run: echo hi && uname -a
