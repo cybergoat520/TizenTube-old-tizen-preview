@@ -5,7 +5,8 @@
 'use strict';
 const fs = require('fs');
 const path = require('path');
-const acorn = require('acorn');
+let acorn;
+try { acorn = require('acorn'); } catch (e) { acorn = require('./vendor/acorn.js'); }
 
 const dir = process.argv[2] ? path.resolve(process.argv[2]) : path.join(__dirname, '..', 'app');
 const files = fs.readdirSync(dir).filter(function (f) { return /\.js$/.test(f); }).sort();

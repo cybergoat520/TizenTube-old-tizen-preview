@@ -1,11 +1,10 @@
 name: sync-upstream-preview
 
-# 定时/手动检查上游 numbereleven-a/TizenTube-old-tizen 最新 release，
-# 用 tools/patch_upstream.py 重放 preview 补丁 → 纯 ES5 门禁 → 构建未签名 .wgt
-# → 校验 → 上传 artifact 并发布 GitHub Release（gh CLI + 仓库自带 GITHUB_TOKEN）。
+# Daily/manual: resolve latest upstream release -> replay preview patch -> ES5 gate ->
+# build unsigned preview wgt -> verify -> upload artifact -> GitHub Release.
 on:
   schedule:
-    - cron: '17 3 * * *'          # 每天 03:17 UTC (11:17 CST)
+    - cron: '17 3 * * *'
   workflow_dispatch:
 
 permissions:
@@ -17,21 +16,19 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # GitHub-hosted runners for this account stayed queued >10 min (even a trivial echo
+    # workflow), so the job runs on the NAS self-hosted runner labeled ttp-preview.
+    runs-on: [self-hosted, ttp-preview]
+    timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Setup node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
+      - name: Toolchain versions
+        run: |
+          python3 --version
+          node --version
+          uname -a
 
       - name: Resolve latest upstream release and download source
         id: up
@@ -52,7 +49,7 @@ jobs:
           chmod 600 build/secrets/sync.token
           test -s build/secrets/sync.token
 
-      - name: Replay preview patch onto upstream source (fails loudly on anchor mismatch)
+      - name: Replay preview patch onto upstream source
         id: patch
         env:
           UPSTREAM_VERSION: ${{ steps.up.outputs.version }}
@@ -70,10 +67,9 @@ jobs:
             --sync-token build/secrets/sync.token \
             --force
 
-      - name: ES5 gate (acorn ecmaVersion 5)
+      - name: ES5 gate (acorn ecmaVersion 5, vendored)
         run: |
           set -euo pipefail
-          npm install --no-save --silent acorn@8
           node tools/es5check.js app
 
       - name: Build unsigned preview wgt
@@ -102,7 +98,7 @@ jobs:
 
       - name: Publish GitHub Release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           UPSTREAM_VERSION: ${{ steps.up.outputs.version }}
         run: |
           set -euo pipefail
@@ -112,13 +108,13 @@ jobs:
           BASE="${{ steps.build.outputs.base }}"
           WGT="dist/${BASE}-unsigned.wgt"
           SHA="$(sha256sum "$WGT" | awk '{print $1}')"
-          NOTES="Upstream TizenTube-old-tizen ${UPSTREAM_VERSION} + preview patch ${PB} (Smart Hub Preview deep link + sp-sync feed sync). Unsigned wgt; sign with your own Samsung certificate before sideloading. sha256: ${SHA}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$WGT" "${WGT}.sha256" --clobber
-          else
-            gh release create "$TAG" "$WGT" "${WGT}.sha256" \
-              --title "${BASE}" --notes "$NOTES" --target "${GITHUB_SHA}"
-          fi
-          echo "RELEASE_TAG=$TAG"
-          echo "WGT=$WGT"
-          echo "SHA256=$SHA"
+          {
+            echo "Upstream numbereleven-a/TizenTube-old-tizen ${UPSTREAM_VERSION} + preview patch ${PB}."
+            echo ""
+            echo "- file: ${BASE}-unsigned.wgt (unsigned; sign with your own Samsung certificate)"
+            echo "- sha256: ${SHA}"
+            echo "- workflow run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } > build/notes.md
+          python3 tools/publish_release.py --tag "$TAG" --title "${BASE}" \
+            --notes-file build/notes.md --target "${GITHUB_SHA}" \
+            --files "$WGT" "${WGT}.sha256"
